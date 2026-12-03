@@ -11,6 +11,8 @@ function memoryDb() {
   let queue = Promise.resolve();
   let queriedPages = 0;
   const transactionOperationCounts = [];
+  const documentReads = [];
+  const queryFields = [];
   const collection = (name, data = store, operation = () => {}) => ({
     add: async (value) => {
       const key = `${name}/${value._id}`;
@@ -19,18 +21,25 @@ function memoryDb() {
       return { id: value._id };
     },
     doc: (id) => ({
-      get: async () => { operation(); return { data: data.has(`${name}/${id}`) ? [structuredClone(data.get(`${name}/${id}`))] : [] }; },
+      get: async () => { documentReads.push(id); operation(); return { data: data.has(`${name}/${id}`) ? [structuredClone(data.get(`${name}/${id}`))] : [] }; },
       set: async (value) => { operation(); data.set(`${name}/${id}`, structuredClone(value)); },
     }),
     where: (filter) => {
       let offset = 0;
       let count = 100;
+      let fields;
       const query = {
         skip: (value) => { offset = value; return query; },
         limit: (value) => { count = value; return query; },
+        field: (value) => { fields = value; return query; },
         get: async () => {
           queriedPages += 1;
-          return { data: [...data.entries()].filter(([key, doc]) => key.startsWith(`${name}/`) && Object.entries(filter).every(([field, value]) => doc[field] === value)).slice(offset, offset + count).map(([, doc]) => structuredClone(doc)) };
+          queryFields.push(fields);
+          return { data: [...data.entries()].filter(([key, doc]) => key.startsWith(`${name}/`) && Object.entries(filter).every(([field, value]) => doc[field] === value)).slice(offset, offset + count).map(([, doc]) => {
+            const projected = { ...doc };
+            for (const [key, include] of Object.entries(fields || {})) if (!include) delete projected[key];
+            return structuredClone(projected);
+          }) };
         },
       };
       return query;
@@ -40,6 +49,7 @@ function memoryDb() {
     store,
     collection,
     transactionOperationCounts,
+    documentReads, queryFields,
     get queriedPages() { return queriedPages; },
     runTransaction: (callback) => {
       const task = queue.then(async () => {
@@ -301,6 +311,47 @@ test('list pagination and user statistics read beyond the SDK default page', asy
   assert.equal(new Set([...first.games, ...last.games].map((game) => game.id)).size, 105);
   assert.equal((await call('getUserHistory', { userId: users[0].id })).stats.completedGames, 105);
   assert.ok(db.queriedPages >= 6);
+});
+
+test('large settled histories read projected settlements without fetching hands, preserving every metric', async () => {
+  const { db, call, users, created, auth } = await setup();
+  const rules = await import('../public/rules.mjs');
+  const stats = await import('../public/stats.mjs');
+  const rawGames = [];
+  for (let i = 0; i < 40; i++) {
+    const id = `g_${(500 + i).toString(16).padStart(32, '0')}`;
+    let game = { ...rules.createGame({ players: users.map(u => u.name), mainDealer: i % 5 }, { id, now: '2026-12-03T10:00:00Z' }),
+      kind: 'game', title: `historical-${i}`, playerIds: users.map(u => u.id), version: 0 };
+    for (let round = 0; round < 50; round++) game = rules.applyRound(game,
+      round === 7 ? { type: 'wrong', wrongPlayer: i % 5 } :
+        { mainDealer: game.mainDealer ?? 2, viceDealer: ((game.mainDealer ?? 2) + 1) % 5, score: [0, 35, 80, 120, 155, 160, 200][(i + round) % 7] },
+      { id: `${id}-${round}`, now: '2026-12-03T10:01:00Z' });
+    game = rules.finishGame(game, '2026-12-03T11:00:00Z');
+    game.statistics = stats.gameStats(game);
+    rawGames.push(structuredClone(game));
+    // Future private fields in a settlement must not leak through the cache.
+    game.statistics[0].internalNote = 'must-not-leak';
+    db.store.set(`${COLLECTION}/${id}`, game);
+  }
+  db.documentReads.length = 0;
+  const history = await call('getUserHistory', { userId: users[0].id });
+  assert.ok(!history.error, JSON.stringify(history.error));
+  assert.deepEqual(history.stats, stats.userStats(users[0].id, [...rawGames].reverse()));
+  assert.equal(history.games.length, 40);
+  assert.ok(history.games.every(g => g.roundCount === 50 && !('rounds' in g)));
+  assert.ok(!JSON.stringify(history).includes('must-not-leak'));
+  assert.ok(db.documentReads.every(id => id === users[0].id || id === created.game.id), 'settled hands must not be fetched');
+  assert.ok(db.queryFields.some(fields => fields?.rounds === false && fields?.writeKeyHash === false));
+  const listed = await call('listGames');
+  for (const game of rawGames) assert.deepEqual(listed.games.find(g => g.id === game.id).statistics, stats.gameStats(game));
+  // Old/incomplete settlement formats still replay only their own source game.
+  const old = db.store.get(`${COLLECTION}/${rawGames[0].id}`);
+  delete old.statistics[0].mainDealerUpgradeAverage;
+  db.documentReads.length = 0;
+  assert.deepEqual((await call('getUserHistory', { userId: users[0].id })).stats, history.stats);
+  assert.ok(db.documentReads.includes(old.id));
+  assert.equal(db.documentReads.filter(id => rawGames.some(g => g.id === id)).length, 1);
+  assert.equal(db.store.get(`${COLLECTION}/${auth.gameId}`).rounds.length, 0, 'read optimization never changes stored games');
 });
 
 test('game document collision, round cap and byte cap never commit partial writes', async () => {

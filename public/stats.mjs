@@ -103,11 +103,11 @@ export function gameStats(game) {
  * Role averages are weighted by rounds; average rank is weighted by games.
  * Profile IDs preserve identity even when two profiles share a nickname.
  */
-export function userStats(userId, games) {
+export function userStats(userId, games, { summaries = false } = {}) {
   const history = games
-    .filter(game => game.status === 'finished' && game.rounds?.length)
+    .filter(game => game.status === 'finished' && (summaries ? game.roundCount : game.rounds?.length))
     .flatMap(game => {
-      const row = gameStats(game).find(result => result.userId === userId);
+      const row = (summaries ? game.statistics : gameStats(game)).find(result => result.userId === userId);
       return row ? [{
         gameId: game.id,
         title: game.title || '牌局',

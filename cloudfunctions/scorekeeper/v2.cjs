@@ -81,7 +81,8 @@ function publicGame(doc, stats, summary = false) {
     initialMainDealer: doc.initialMainDealer, mainDealer: doc.mainDealer,
     levels: doc.levels, status: doc.status, version: doc.version,
     createdAt: doc.createdAt, updatedAt: doc.updatedAt, finishedAt: doc.finishedAt,
-    roundCount: doc.rounds.length, statistics: stats.gameStats(doc),
+    roundCount: doc.rounds?.length ?? doc.roundCount,
+    statistics: summary && !Array.isArray(doc.rounds) ? doc.statistics : stats.gameStats(doc),
   };
   if (!summary) game.rounds = doc.rounds;
   return structuredClone(game);
@@ -110,18 +111,60 @@ function authorizeGame(doc, key) {
   }
 }
 
-async function scanKind(db, kind) {
+async function scanKind(db, kind, fields) {
   const docs = [];
   // No composite index is required; sort the small bounded result in memory.
   // Fetch one extra record so totals are never silently calculated from partial data.
   for (let offset = 0; offset <= MAX_LIST_RECORDS; offset += 100) {
-    const result = await db.collection(COLLECTION).where({ kind }).skip(offset).limit(Math.min(100, MAX_LIST_RECORDS + 1 - offset)).get();
+    let query = db.collection(COLLECTION).where({ kind }).skip(offset).limit(Math.min(100, MAX_LIST_RECORDS + 1 - offset));
+    if (fields) query = query.field(fields);
+    const result = await query.get();
     const page = Array.isArray(result?.data) ? result.data : [];
     docs.push(...page);
     if (page.length < Math.min(100, MAX_LIST_RECORDS + 1 - offset)) break;
   }
   if (docs.length > MAX_LIST_RECORDS) throw new ApiError('DATA_LIMIT', '记录数量超过当前查询上限，请联系管理员升级历史查询');
   return docs;
+}
+
+function settledSummary(doc, stats) {
+  if (doc.status !== 'finished' || !Array.isArray(doc.statistics) || doc.statistics.length !== 5) return null;
+  // Only complete current-format settlements may replace a replay. Older
+  // snapshots fall back to their source rounds; unknown fields never escape.
+  const keys = Object.keys(stats.gameStats({ ...doc, rounds: [] })[0]);
+  const rows = doc.statistics;
+  if (new Set(rows.map(row => row.seat)).size !== 5 || rows.some(row =>
+    !Number.isInteger(row.seat) || row.seat < 0 || row.seat > 4 ||
+    row.userId !== doc.playerIds?.[row.seat] || row.name !== doc.players?.[row.seat] ||
+    keys.some(key => !Object.hasOwn(row, key)) ||
+    ['mainDealerRounds', 'viceDealerRounds', 'idleRounds', 'wrongRounds'].some(key => !Number.isSafeInteger(row[key]) || row[key] < 0)
+  )) return null;
+  const normal = rows.reduce((sum, row) => sum + row.mainDealerRounds, 0);
+  const wrong = rows.reduce((sum, row) => sum + row.wrongRounds, 0);
+  if (normal + wrong > MAX_ROUNDS || rows.reduce((sum, row) => sum + row.viceDealerRounds, 0) !== normal ||
+      rows.reduce((sum, row) => sum + row.idleRounds, 0) !== normal * 3 ||
+      rows.some(row => row.mainDealerRounds + row.viceDealerRounds + row.idleRounds !== normal || row.finalLevel !== doc.levels?.[row.seat])) return null;
+  return { ...doc, roundCount: normal + wrong,
+    statistics: rows.map(row => Object.fromEntries(keys.map(key => [key, row[key]]))) };
+}
+
+async function scanGameSummaries(db, stats) {
+  // A history visit used to download and replay every hand twice in parallel
+  // (index + user history). Project large rounds out at the database boundary.
+  const docs = await scanKind(db, 'game', { rounds: false, writeKeyHash: false });
+  const summaries = [];
+  for (let offset = 0; offset < docs.length; offset += 4) {
+    const page = await Promise.all(docs.slice(offset, offset + 4).map(async doc => {
+      const settled = settledSummary(doc, stats);
+      if (settled) return settled;
+      const full = requireGame(documentData(await db.collection(COLLECTION).doc(doc.id).get()));
+      return { ...doc, status: full.status, version: full.version, mainDealer: full.mainDealer,
+        levels: full.levels, updatedAt: full.updatedAt, finishedAt: full.finishedAt,
+        roundCount: full.rounds.length, statistics: stats.gameStats(full) };
+    }));
+    summaries.push(...page);
+  }
+  return summaries;
 }
 
 function newestFirst(left, right) {
@@ -159,7 +202,7 @@ function createHandler({ db, now = () => new Date().toISOString(), randomId = ()
       if (event.action === 'listGames') {
         const { limit, offset } = pagination(payload);
         if (payload.status !== undefined && !['active', 'finished', 'all'].includes(payload.status)) throw new ApiError('VALIDATION', '牌局状态无效');
-        const all = (await scanKind(db, 'game')).filter((doc) => !payload.status || payload.status === 'all' || doc.status === payload.status).sort(newestFirst);
+        const all = (await scanGameSummaries(db, stats)).filter((doc) => !payload.status || payload.status === 'all' || doc.status === payload.status).sort(newestFirst);
         const games = all.slice(offset, offset + limit).map((doc) => publicGame(doc, stats, true));
         return offset + limit < all.length ? { games, nextCursor: String(offset + limit) } : { games };
       }
@@ -169,8 +212,8 @@ function createHandler({ db, now = () => new Date().toISOString(), randomId = ()
         if (typeof id !== 'string' || !USER_ID.test(id)) throw new ApiError('VALIDATION', '玩家编号无效');
         const user = documentData(await db.collection(COLLECTION).doc(id).get());
         if (!user || user.kind !== 'profile') throw new ApiError('NOT_FOUND', '找不到这位玩家');
-        const games = (await scanKind(db, 'game')).filter((doc) => doc.status === 'finished' && doc.playerIds.includes(id)).sort(newestFirst);
-        return { user: publicUser(user), stats: stats.userStats(id, games), games: games.map((game) => publicGame(game, stats, true)) };
+        const games = (await scanGameSummaries(db, stats)).filter((doc) => doc.status === 'finished' && doc.playerIds.includes(id)).sort(newestFirst);
+        return { user: publicUser(user), stats: stats.userStats(id, games, { summaries: true }), games: games.map((game) => publicGame(game, stats, true)) };
       }
 
       if (event.action === 'createGame') {
